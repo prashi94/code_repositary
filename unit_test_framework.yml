@@ -1,0 +1,139 @@
+name: Run Tests on Target File Changes
+trigger: none
+
+stages:
+  - stage: Build
+    jobs:
+      - job: Build
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: true
+
+          - script: python -m pip install pytest==7.1.2 sqlparse==0.5.0 flake8==6.1.0 pytest-harvest==1.10.5 databricks-connect==15.4
+            displayName: 'Install packages'
+            env:
+              PIP_NO_CACHE_DIR: 1
+
+          - bash: |
+              # Extract repository path from environment variables
+              repo_path=$(echo $BUILD_REPOSITORY_NAME)
+              echo "Repository path is $repo_path"
+
+              # Initialize WORKSPACE_PATH variable
+              export WORKSPACE_PATH=""
+            displayName: 'Verify Environment Variables'
+
+          - bash: |
+              echo "### DEBUG: Fetching all branches"
+              git fetch --all
+
+              # Get target and source branches
+              ref=$(echo $(System.PullRequest.TargetBranch))
+              target_branch=${ref#refs/heads/}
+              echo "Target branch: $target_branch"
+
+              source_branch=$(echo $(System.PullRequest.SourceBranch))
+              source_branch=${source_branch#refs/heads/}
+              echo "Source branch: $source_branch"
+
+              # List changed files
+              changed_files=$(git diff --name-only --diff-filter=ACMR origin/$target_branch)
+              echo "DEBUG: Changed files: $changed_files"
+
+              echo "##vso[task.setvariable variable=changed_files;isoutput=true]$changed_files"
+
+              git checkout $source_branch
+              current_branch=$(git rev-parse --abbrev-ref HEAD)
+              echo "DEBUG: Current branch after checkout: $current_branch"
+
+              # Set Databricks environment variables
+              export DATABRICKS_HOST=https://adb-1012300040248746.6.azuredatabricks.net/
+              export DATABRICKS_TOKEN=dapie9769c6c7437a46a7a8ac6bc2e60b9d8-2
+              export DATABRICKS_CLUSTER_ID=0829-102715-nx8fz6wd
+              export DATABRICKS_ORG_ID=1012300040248746
+              export DATABRICKS_PORT=443
+
+              export PYTHONPATH=$PYTHONPATH:/home/vsts/work/1/s/AzureDatabricks
+              echo "PYTHONPATH is set to $PYTHONPATH"
+
+              echo "DEBUG: Building targeted test list..."
+
+              # Map: test_dir -> "file1 file2 file3"
+              declare -A tests_by_dir
+
+              # Split changed files into array
+              IFS=$'\n' read -d '' -r -a files_array <<< "$changed_files"
+
+              for file in "${files_array[@]}"; do
+                  [ -z "$file" ] && continue
+                  echo "DEBUG: Processing file $file"
+
+                  # 1) If the changed file IS a test file, run it directly
+                  if [[ "$file" == */tests/test_*.py ]]; then
+                      if [ -f "$file" ]; then
+                          test_dir="$(dirname "$file")"
+                          tests_by_dir["$test_dir"]="${tests_by_dir["$test_dir"]} $file"
+                          echo "DEBUG: Added direct test: $file"
+                      else
+                          echo "DEBUG: Test file not found on disk: $file"
+                      fi
+                      continue
+                  fi
+
+                  # 2) If the changed file is a python main file, map it to sibling tests/test_<name>.py
+                  if [[ "$file" == *.py ]]; then
+                      dir_path="$(dirname "$file")"
+                      base_name="$(basename "$file" .py)"
+                      candidate_test="$dir_path/tests/test_${base_name}.py"
+
+                      if [ -f "$candidate_test" ]; then
+                          test_dir="$(dirname "$candidate_test")"
+                          tests_by_dir["$test_dir"]="${tests_by_dir["$test_dir"]} $candidate_test"
+                          echo "DEBUG: Added mapped test: $candidate_test"
+                      else
+                          echo "DEBUG: No mapped test for $file (expected $candidate_test)"
+                      fi
+                  fi
+              done
+
+              # If no targeted tests found, exit successfully
+              if [ ${#tests_by_dir[@]} -eq 0 ]; then
+                  echo "DEBUG: No targeted tests found to run."
+                  exit 0
+              fi
+
+              echo "DEBUG: Started running targeted testcases"
+
+              # Run pytest per test_dir so WORKSPACE_PATH points to the right folder
+              for test_dir in "${!tests_by_dir[@]}"; do
+                  # Deduplicate file list
+                  files="$(echo "${tests_by_dir["$test_dir"]}" | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ')"
+
+                  export WORKSPACE_PATH="$test_dir"
+                  echo "DEBUG: WORKSPACE_PATH=$WORKSPACE_PATH"
+                  echo "DEBUG: Running pytest for files: $files"
+
+                  # Make junit filename unique per folder so results don't overwrite
+                  safe_name="$(echo "$test_dir" | tr '/' '_' | tr -cd '[:alnum:]_')"
+                  python -m pytest $files --junitxml="pytest-results-${safe_name}.xml" --tb=short \
+                    || echo "ERROR: Tests failed for $test_dir"
+              done
+            displayName: 'Run only matching tests for changed main files'
+            
+          - script: |
+              echo "### DEBUG: Publishing code standards failure message"
+              echo "##vso[task.logissue type=error;]Code Standards Failed"
+              pipeline_url="$(echo $(System.TeamFoundationServerUri)/$(System.TeamProject)/_build/results?buildId=$(Build.BuildId))&view=ms.vss-test-web.build-test-results-tab"
+              echo "##vso[task.logissue type=error]Click Here for Pipeline Results... Then select Tests to see your results"
+            displayName: 'Publish pytest results'
+            condition: failed()
+
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '**/pytest-results*.xml'
+              mergeTestResults: true
+              failTaskOnFailedTests: true
+              reportGenerator: VSTSPR
+            condition: always()
